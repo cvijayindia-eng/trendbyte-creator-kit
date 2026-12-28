@@ -1,0 +1,29 @@
+name: Creator Kit checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Unit tests
+        run: python -m unittest -v
+      - name: Install free audio and video tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq espeak-ng ffmpeg
+      - name: Tamil voice and video smoke test
+        run: |
+          espeak-ng -v ta -p 85 -s 165 -w /tmp/voice.wav 'வணக்கம் நண்பா! இன்று என்ன திட்டம்?'
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i color=c=teal:s=720x1280:r=24 -i /tmp/voice.wav -shortest -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart /tmp/demo.mp4
+          ffprobe -v error -show_entries stream=codec_name,codec_type,width,height -of json /tmp/demo.mp4
+          test -s /tmp/demo.mp4
+          ffmpeg -hide_banner -loglevel error -i /tmp/demo.mp4 -f null -

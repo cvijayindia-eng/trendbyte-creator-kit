@@ -27,3 +27,9 @@ jobs:
           ffprobe -v error -show_entries stream=codec_name,codec_type,width,height -of json /tmp/demo.mp4
           test -s /tmp/demo.mp4
           ffmpeg -hide_banner -loglevel error -i /tmp/demo.mp4 -f null -
+      - name: Test the voiceover CLI end to end
+        run: |
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i color=c=teal:s=720x1280:r=24 -t 9 -c:v libx264 -pix_fmt yuv420p /tmp/silent.mp4
+          printf '%s' '[{"start":0.2,"end":3,"character":"cat","text":"வணக்கம்!"},{"start":3.2,"end":6,"character":"duck","text":"என்ன நண்பா?"},{"start":6.2,"end":9,"character":"alarm","text":"எழுந்திரு!"}]' > /tmp/dialogue.json
+          python reel_voice.py --video /tmp/silent.mp4 --dialogue /tmp/dialogue.json --out /tmp/voiced.mp4 --rights-confirmed
+          test "$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of default=nw=1:nk=1 /tmp/voiced.mp4)" = aac

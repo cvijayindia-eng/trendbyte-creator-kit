@@ -1,0 +1,99 @@
+name: Kutty Kids - YouTube private upload
+# Only upload after explicit episode review and OAuth setup.
+# Use GitHub Actions repository secrets KUTTY_YT_CLIENT_ID,
+# KUTTY_YT_CLIENT_SECRET and KUTTY_YT_REFRESH_TOKEN.
+# OAuth scopes: youtube.readonly and youtube.upload. Never commit tokens.
+on:
+  push:
+    paths: ['.github/workflows/kutty-youtube-private.yml']
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Successful Kutty Story Kids draft generator run ID
+        required: true
+        type: string
+      mode:
+        description: Validate draft, or upload private after review
+        type: choice
+        options: [validate, private-upload]
+        default: validate
+      review_confirmed:
+        description: I reviewed this episode and confirm channel eligibility and rights
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: kutty-youtube-private
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download original draft
+        uses: actions/download-artifact@v4
+        with:
+          name: kutty-story-review-draft
+          path: draft
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run_id || '52439648197' }}
+      - name: Verify draft and construct upload metadata
+        run: |
+          command -v ffprobe >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          python - <<'PY'
+          import json, pathlib, subprocess
+          root = pathlib.Path('draft')
+          meta = json.loads((root/'metadata.json').read_text(encoding='utf-8'))
+          assert meta.get('madeForKids') is True and meta.get('reviewRequired') is True
+          title = meta['title']
+          assert isinstance(title,str) and 0 < len(title) <= 100
+          assert (root/'thumbnail.png').stat().st_size > 1000
+          video = root/'story.mp4'
+          probe = json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-show_format','-of','json',str(video)]))
+          assert any(s['codec_type']=='audio' for s in probe['streams'])
+          assert any(s['codec_type']=='video' and s['width']==720 and s['height']==1280 for s in probe['streams'])
+          assert 0 < float(probe['format']['duration']) <= 180
+          body = {'snippet': {'title':title,'description':meta['description'],'tags':meta['tags'],'categoryId':'27','defaultLanguage':'ta'}, 'status':{'privacyStatus':'private','selfDeclaredMadeForKids':True}}
+          (root/'upload.json').write_text(json.dumps(body,ensure_ascii=False),encoding='utf-8')
+          print('Validated 9:16 video, audio, thumbnail, and private Made for Kids metadata.')
+          PY
+      - name: Require review confirmation before upload
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'private-upload' && !inputs.review_confirmed
+        run: exit 1
+      - name: Install official Google API libraries
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'private-upload' && inputs.review_confirmed
+        run: pip install google-api-python-client google-auth
+      - name: Verify channel and upload private
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'private-upload' && inputs.review_confirmed
+        env:
+          YT_CLIENT_ID: ${{ secrets.KUTTY_YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.KUTTY_YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.KUTTY_YT_REFRESH_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os, pathlib
+          from google.oauth2.credentials import Credentials
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaFileUpload
+          names = ['YT_CLIENT_ID','YT_CLIENT_SECRET','YT_REFRESH_TOKEN']
+          if not all(os.getenv(n) for n in names):
+              raise SystemExit('Missing OAuth credentials. Add repository secrets before upload.')
+          scopes = ['https://www.googleapis.com/auth/youtube.readonly','https://www.googleapis.com/auth/youtube.upload']
+          c = Credentials(token=None,refresh_token=os.environ['YT_REFRESH_TOKEN'],client_id=os.environ['YT_CLIENT_ID'],client_secret=os.environ['YT_CLIENT_SECRET'],token_uri='https://oauth2.googleapis.com/token',scopes=scopes)
+          yt = build('youtube','v3',credentials=c,cache_discovery=False)
+          target = yt.channels().list(part='id',forHandle='@VJC-q8u').execute().get('items',[])
+          mine = yt.channels().list(part='id,snippet',mine=True).execute().get('items',[])
+          if len(target)!=1 or len(mine)!=1 or target[0]['id']!=mine[0]['id']:
+              raise SystemExit('Wrong channel or channel not resolved. No upload performed.')
+          print('Verified target channel @VJC-q8u.')
+          root = pathlib.Path('draft')
+          body=json.loads((root/'upload.json').read_text(encoding='utf-8'))
+          result=yt.videos().insert(part='snippet,status',body=body,media_body=MediaFileUpload(str(root/'story.mp4'),mimetype='video/mp4',resumable=True)).execute(num_retries=0)
+          print('Private upload video ID:',result['id'])
+          print('Review in YouTube Studio before making public.')
+          PY

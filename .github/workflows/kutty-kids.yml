@@ -1,0 +1,258 @@
+name: Kutty Story Kids - draft generator
+on:
+  push:
+    paths: [".github/workflows/kutty-kids.yml"]
+  schedule:
+    - cron: '7 1 * * *'
+  workflow_dispatch:
+    inputs:
+      story:
+        description: Original story
+        type: choice
+        options: [seed, sharing, help]
+        default: seed
+      ai_story:
+        description: Use configured optional Gemini API (review required)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: kutty-story-drafts
+  cancel-in-progress: false
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg espeak-ng fonts-noto-core libraqm0
+      - run: pip install Pillow==11.3.0
+      - name: Prepare bundled renderer and unit tests
+        run: |
+          mkdir -p kids
+          cat > kids/kutty.py <<'KUTTY_PY'
+          """Original Tamil kids' story animation. Python/Pillow + FFmpeg + eSpeak NG."""
+          import argparse, hashlib, json, math, os, pathlib, shutil, subprocess, tempfile, urllib.request, wave
+          from PIL import Image, ImageDraw, ImageFont
+          W,H,FPS=720,1280,24
+          FONT="/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf"
+          BOLD="/usr/share/fonts/truetype/noto/NotoSansTamil-Bold.ttf"
+          STORIES={
+          "seed":{"title":"முயலும் சிறிய விதையும்","lesson":"பொறுமையும் பராமரிப்பும் வளர்ச்சியைத் தரும்.","scenes":[
+          {"place":"garden","text":"குட்டி முயல் தோட்டத்தில் ஒரு விதையைக் கண்டது.","action":"seed"},
+          {"place":"garden","text":"விதையை மண்ணில் வைத்து தினமும் தண்ணீர் ஊற்றியது.","action":"water"},
+          {"place":"garden","text":"சில நாட்கள் கழித்து ஒரு பச்சை இலை முளைத்தது.","action":"sprout"},
+          {"place":"garden","text":"முயலும் ஆமையும் செடியைப் பார்த்து மகிழ்ந்தன.","action":"flower"},
+          {"place":"garden","text":"பொறுமையாக அன்புடன் கவனித்தால் வளர்ச்சி வரும்.","action":"flower"}]},
+          "sharing":{"title":"முயலின் பழக்கூடை","lesson":"பகிர்ந்து கொண்டால் மகிழ்ச்சி பெருகும்.","scenes":[
+          {"place":"orchard","text":"முயல் தோட்டத்தில் மூன்று பழங்களைச் சேகரித்தது.","action":"fruit"},
+          {"place":"orchard","text":"ஆமை வந்தது. அதற்கும் ஒரு பழம் வேண்டும் என்று கேட்டது.","action":"fruit"},
+          {"place":"orchard","text":"முயல் அன்புடன் ஒரு பழத்தை ஆமைக்குக் கொடுத்தது.","action":"share"},
+          {"place":"orchard","text":"இருவரும் நிழலில் அமர்ந்து பழங்களைச் சுவைத்தனர்.","action":"share"},
+          {"place":"orchard","text":"பகிர்ந்து கொண்டால் மகிழ்ச்சி பெருகும்.","action":"share"}]},
+          "help":{"title":"ஆமையின் சிறிய உதவி","lesson":"நண்பர்களுக்கு உதவுவது நல்ல பழக்கம்.","scenes":[
+          {"place":"pond","text":"குட்டி முயல் குளத்தின் அருகே விளையாடியது.","action":"ball"},
+          {"place":"pond","text":"அதன் பந்து மெதுவாக உருண்டு புல்லில் மறைந்தது.","action":"balllost"},
+          {"place":"pond","text":"ஆமை புல்லுக்கு அருகில் பந்தைக் கண்டது.","action":"ballfound"},
+          {"place":"pond","text":"ஆமை பந்தைக் கொடுத்ததும் முயல் நன்றி சொன்னது.","action":"ball"},
+          {"place":"pond","text":"நண்பர்களுக்கு உதவுவது நல்ல பழக்கம்.","action":"ball"}]}}
+          PLACES={"garden","orchard","pond"}; ACTIONS={"seed","water","sprout","flower","fruit","share","ball","balllost","ballfound"}
+          def run(*args):
+              subprocess.run(list(map(str,args)),check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+          def validate(s):
+              if not isinstance(s,dict) or set(s)!={"title","lesson","scenes"}: raise ValueError("invalid story fields")
+              for k in ("title","lesson"):
+                  if not isinstance(s[k],str) or not 5<=len(s[k])<=120: raise ValueError(k)
+              if not isinstance(s["scenes"],list) or not 4<=len(s["scenes"])<=7: raise ValueError("scene count")
+              for x in s["scenes"]:
+                  if not isinstance(x,dict) or set(x)!={"place","text","action"} or x["place"] not in PLACES or x["action"] not in ACTIONS: raise ValueError("scene fields")
+                  if not isinstance(x["text"],str) or not 12<=len(x["text"])<=160 or not any("\u0b80"<=c<="\u0bff" for c in x["text"]): raise ValueError("Tamil narration required")
+              return s
+          def ai_story():
+              """Opt-in only. No model call if key/model absent. Output always a draft."""
+              key=os.environ.get("GEMINI_API_KEY"); model=os.environ.get("GEMINI_MODEL")
+              if not key or not model: raise SystemExit("Set GEMINI_API_KEY and GEMINI_MODEL (free eligible model) explicitly.")
+              if not model.replace("-","").replace(".","").isalnum(): raise ValueError("invalid model")
+              prompt=("Write one original gentle Tamil story for ages 4-8, with a rabbit and turtle, "
+                      "a clear beginning, middle and end, and a prosocial lesson. No danger, ads, branded characters, "
+                      "personal data or instructions to contact anyone. Return JSON with title, lesson, scenes (5 objects "
+                      "each with place, text in Tamil, action). Allowed places: "+str(sorted(PLACES))+"; actions: "+str(sorted(ACTIONS))+". "
+                      "Each text 12-100 characters. Use matching actions and settings. No markdown.")
+              req=urllib.request.Request("https://generativelanguage.googleapis.com/v1beta/models/"+model+":generateContent",
+                  data=json.dumps({"contents":[{"parts":[{"text":prompt}]}],"generationConfig":{"responseMimeType":"application/json","maxOutputTokens":2000}}).encode(),
+                  headers={"Content-Type":"application/json","x-goog-api-key":key})
+              with urllib.request.urlopen(req,timeout=45) as r: response=json.load(r)
+              return validate(json.loads(response["candidates"][0]["content"]["parts"][0]["text"]))
+          def ellipse(d,xy,fill,outline=None,width=1): d.ellipse(tuple(int(x) for x in xy),fill=fill,outline=outline,width=width)
+          def rabbit(d,x,y,t):
+              y+=int(math.sin(3*t)*7); c="#f1e3db"; edge="#a98377"
+              ellipse(d,(x-72,y-112,x+72,y+72),c,edge,4)
+              for u in (-39,39):
+                  ellipse(d,(x+u-24,y-245,x+u+24,y-83),c,edge,4); ellipse(d,(x+u-11,y-224,x+u+11,y-112),"#efb4af")
+              ellipse(d,(x-84,y-158,x+84,y-18),c,edge,4)
+              for u in (-29,29):
+                  ellipse(d,(x+u-12,y-112,x+u+12,y-88),"#253e42"); ellipse(d,(x+u-5,y-111,x+u+2,y-104),"white")
+              ellipse(d,(x-11,y-80,x+11,y-65),"#c97577"); d.arc((x-26,y-80,x+26,y-42),0,180,fill=edge,width=4)
+              for u in (-45,45): ellipse(d,(x+u-30,y+40,x+u+30,y+86),c,edge,4)
+              d.arc((x-27,y-30,x+27,y+13),10,170,fill="#cba395",width=3)
+          def turtle(d,x,y,t):
+              y+=int(math.sin(2*t+1)*4)
+              for u in (-52,36): ellipse(d,(x+u-22,y+3,x+u+22,y+50),"#8fb76a","#456c43",3)
+              ellipse(d,(x-92,y-90,x+78,y+35),"#557f54","#345741",4)
+              ellipse(d,(x-68,y-76,x+54,y+12),"#a1b966","#436c45",4)
+              d.line((x-8,y-73,x-8,y+10),fill="#53794a",width=4); d.line((x-62,y-31,x+50,y-31),fill="#53794a",width=4)
+              ellipse(d,(x+50,y-59,x+118,y+9),"#a5c77b","#456c43",3)
+              ellipse(d,(x+88,y-42,x+99,y-30),"#253e42"); d.arc((x+88,y-24,x+108,y-10),0,160,fill="#345741",width=3)
+          def wrap(draw,s,font,width):
+              lines=[]; line=""
+              for word in s.split():
+                  cand=(line+" "+word).strip()
+                  if draw.textlength(cand,font=font)>width and line: lines.append(line);line=word
+                  else: line=cand
+              if line: lines.append(line)
+              return lines
+          def frame(story,scene,index,t):
+              im=Image.new("RGB",(W,H),"#d7eef3");d=ImageDraw.Draw(im)
+              # original hand-drawn-style vector shapes, no third-party characters/assets
+              for y in range(840): 
+                  k=y/840; d.line((0,y,W,y),fill=(int(176+54*k),int(221+18*k),int(238+8*k)))
+              ellipse(d,(510,145,625,260),"#ffdb85")
+              for x,y in [(60,250),(360,350),(490,110)]:
+                  for dx,dy,r in [(0,20,50),(50,0,61),(100,25,48)]:ellipse(d,(x+dx-r,y+dy-r,x+dx+r,y+dy+r),"#f7fbef")
+              ellipse(d,(-450,480,640,1170),"#a4c890"); ellipse(d,(180,510,1120,1240),"#85b99b")
+              d.rectangle((0,810,W,H),fill="#92ba78")
+              for x in (85,625):
+                  d.rounded_rectangle((x-14,460,x+14,780),radius=12,fill="#8c6045")
+                  for dx,dy in [(-60,0),(30,-62),(65,25),(-5,-85)]:ellipse(d,(x+dx-80,460+dy-80,x+dx+80,460+dy+80),"#4c936d")
+              if scene["place"]=="pond": ellipse(d,(72,725,650,990),"#6eb7d1","#47869b",5)
+              ellipse(d,(92,917,615,1100),"#7ca66a")
+              a=scene["action"]; px=360; py=910
+              rabbit(d,186,855,t); turtle(d,500,920,t)
+              if a in {"seed","water","sprout","flower"}:
+                  ellipse(d,(px-51,py-25,px+51,py+25),"#8b6149")
+                  if a in {"sprout","flower"}:
+                      d.line((px,py,px+8,py-120),fill="#37764c",width=9)
+                      ellipse(d,(px-55,py-95,px+10,py-52),"#438d54")
+                      ellipse(d,(px+4,py-103,px+62,py-66),"#65a954")
+                  if a=="flower":
+                      for q in range(6):
+                          rad=q*math.pi/3; x=px+8+30*math.cos(rad);y=py-122+30*math.sin(rad)
+                          ellipse(d,(x-22,y-22,x+22,y+22),"#ed9b65")
+                      ellipse(d,(px-8,py-138,px+24,py-106),"#f5d478")
+                  if a=="seed": ellipse(d,(px-11,py-15,px+11,py),"#f9d884")
+                  if a=="water":
+                      for k in range(5):
+                          yy=py-85+((t*95+k*16)%68);ellipse(d,(px+k*6-18,yy,px+k*6-10,yy+15),"#5faac9")
+              elif a in {"fruit","share"}:
+                  for j in range(3 if a=="fruit" else 2):
+                      x=px-34+j*30;ellipse(d,(x-18,py-28,x+18,py+8),"#ee9c55")
+                      d.line((x,py-28,x+4,py-40),fill="#43794d",width=4)
+              else:
+                  x=px+int(20*math.sin(t*3)) if a=="ball" else 450
+                  ellipse(d,(x-30,py-30,x+30,py+30),"#e59372","#9c5f56",4)
+                  d.arc((x-20,py-26,x+20,py+26),85,270,fill="#fff4df",width=5)
+              f=ImageFont.truetype(BOLD,35); small=ImageFont.truetype(FONT,25); cap=ImageFont.truetype(BOLD,37)
+              d.rounded_rectangle((35,60,W-35,165),radius=27,fill="#fff9ed")
+              for j,line in enumerate(wrap(d,story["title"],f,610)):d.text((W/2,83+j*41),line,font=f,fill="#2e504c",anchor="mt")
+              d.rounded_rectangle((40,1030,W-40,1205),radius=32,fill="#fff9ed")
+              lines=wrap(d,scene["text"],cap,600); yy=1064+(3-len(lines))*15
+              for i,line in enumerate(lines):d.text((W/2,yy+i*43),line,font=cap,fill="#264d44",anchor="mt")
+              d.text((W/2,1242),"குட்டி கதைகள்  -  "+str(index+1),font=small,fill="#294b3a",anchor="mm")
+              return im
+          def speech(text,path):
+              if not shutil.which("espeak-ng"): raise RuntimeError("Missing espeak-ng; install it before rendering narration")
+              run("espeak-ng","-v","ta","-s","140","-p","52","-w",path,text)
+              with wave.open(str(path),"rb") as w:
+                  if w.getnframes()==0:raise RuntimeError("empty speech")
+                  return w.getnframes()/w.getframerate()
+          def render(story,out,preview=False):
+              validate(story);out=pathlib.Path(out);out.mkdir(parents=True,exist_ok=True)
+              frame(story,story["scenes"][0],0,0).save(out/"thumbnail.png")
+              (out/"story.json").write_text(json.dumps(story,ensure_ascii=False,indent=2),encoding="utf8")
+              (out/"metadata.json").write_text(json.dumps({"title":story["title"]+" | தமிழ் சிறுவர் கதை","description":story["lesson"]+"\nOriginal animated Tamil story.","tags":["Tamil kids stories","Tamil story","குட்டி கதைகள்"],"madeForKids":True,"reviewRequired":True},ensure_ascii=False,indent=2),encoding="utf8")
+              if preview:return
+              with tempfile.TemporaryDirectory() as td:
+                  wd=pathlib.Path(td); files=[]
+                  for i,scene in enumerate(story["scenes"]):
+                      aud=wd/f"{i}.wav";duration=max(3,speech(scene["text"],aud)+0.7); n=math.ceil(duration*FPS);p=wd/f"{i}.mp4"
+                      proc=subprocess.Popen(["ffmpeg","-y","-v","error","-f","rawvideo","-pix_fmt","rgb24","-s",f"{W}x{H}","-r",str(FPS),"-i","-","-i",str(aud),"-af","apad","-t",str(n/FPS),"-c:v","libx264","-preset","fast","-pix_fmt","yuv420p","-c:a","aac","-ar","44100","-b:a","128k",str(p)],stdin=subprocess.PIPE,stderr=subprocess.PIPE)
+                      try:
+                          # Draw each frame (small motion). No soundtrack; narration is the focus.
+                          for j in range(n):proc.stdin.write(frame(story,scene,i,j/FPS).tobytes())
+                          proc.stdin.close();err=proc.stderr.read();code=proc.wait()
+                          if code:raise RuntimeError(err.decode())
+                      except BaseException:
+                          proc.kill();proc.wait();raise
+                      files.append(p)
+                  concat=wd/"concat.txt";concat.write_text("".join(f"file '{p.name}'\n" for p in files))
+                  run("ffmpeg","-y","-v","error","-f","concat","-safe","0","-i",concat,"-c","copy",out/"story.mp4")
+              probe=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_streams","-of","json",str(out/"story.mp4")]))
+              if not any(x["codec_type"]=="audio" for x in probe["streams"]):raise RuntimeError("Missing audio")
+          if __name__=="__main__":
+              p=argparse.ArgumentParser();p.add_argument("--story",choices=STORIES,default="seed");p.add_argument("--ai",action="store_true");p.add_argument("--preview",action="store_true");p.add_argument("--out",default="output");a=p.parse_args();render(ai_story() if a.ai else STORIES[a.story],a.out,a.preview)
+          KUTTY_PY
+          cat > kids/test_kutty.py <<'KUTTY_PY'
+          import unittest,tempfile,pathlib,json
+          from PIL import Image
+          import kutty
+          class Tests(unittest.TestCase):
+              def test_all_stories(self):
+                  for s in kutty.STORIES.values():
+                      kutty.validate(s)
+                      for i,x in enumerate(s["scenes"]):
+                          im=kutty.frame(s,x,i,0.5)
+                          self.assertEqual(im.size,(720,1280))
+              def test_preview(self):
+                  with tempfile.TemporaryDirectory() as td:
+                      kutty.render(kutty.STORIES["seed"],td,True)
+                      p=pathlib.Path(td)
+                      self.assertTrue((p/"thumbnail.png").stat().st_size>1000)
+                      md=json.loads((p/"metadata.json").read_text())
+                      self.assertTrue(md["madeForKids"])
+                      self.assertTrue(md["reviewRequired"])
+              def test_reject_invalid(self):
+                  with self.assertRaises(ValueError):kutty.validate({"title":"bad"})
+          if __name__=="__main__":unittest.main()
+          KUTTY_PY
+      - run: cd kids && python -m unittest -v
+      - name: Select episode
+        id: episode
+        env:
+          EVENT: ${{ github.event_name }}
+          STORY: ${{ inputs.story }}
+          AI: ${{ inputs.ai_story }}
+          DAILY_AI: ${{ vars.KUTTY_DAILY_AI }}
+        run: |
+          if [ "$EVENT" = push ]; then STORY=seed; AI=false; fi
+          if [ "$EVENT" = schedule ]; then
+            case "$(TZ=Asia/Kolkata date +%F)" in
+              2026-12-30) STORY=seed;; 2026-12-31) STORY=sharing;; 2027-01-01) STORY=help;;
+              *) if [ "$DAILY_AI" = true ]; then AI=true; STORY=seed; else echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; fi;;
+            esac
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+          echo "story=$STORY" >> "$GITHUB_OUTPUT"
+          echo "ai=$AI" >> "$GITHUB_OUTPUT"
+      - name: Render draft
+        if: steps.episode.outputs.run == 'true'
+        env:
+          STORY: ${{ steps.episode.outputs.story }}
+          AI: ${{ steps.episode.outputs.ai }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+        run: |
+          cd kids
+          if [ "$AI" = true ]; then python kutty.py --ai; else python kutty.py --story "$STORY"; fi
+      - name: Verify output
+        if: steps.episode.outputs.run == 'true'
+        run: ffprobe -v error -show_entries stream=codec_type,width,height -of json kids/output/story.mp4
+      - uses: actions/upload-artifact@v4
+        if: steps.episode.outputs.run == 'true'
+        with:
+          name: kutty-story-review-draft
+          path: kids/output/
+          retention-days: 7
